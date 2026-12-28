@@ -42,6 +42,15 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute procedure public.handle_new_user();
 
+-- Backfill profiles for any auth.users created before this migration ran
+insert into public.profiles (id, display_name, avatar_url)
+select
+  u.id,
+  coalesce(u.raw_user_meta_data ->> 'full_name', u.raw_user_meta_data ->> 'name', split_part(u.email, '@', 1), 'User'),
+  u.raw_user_meta_data ->> 'avatar_url'
+from auth.users u
+on conflict (id) do nothing;
+
 -- 2. Households & Members
 create or replace function public.generate_invite_code()
 returns text
