@@ -81,6 +81,7 @@ export default function ReceiptReviewScreen() {
     householdId ? 'equal' : 'none'
   );
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const allMemberIds = useMemo(() => members.map((m) => m.user_id), [members]);
 
@@ -214,9 +215,12 @@ export default function ReceiptReviewScreen() {
   };
 
   const handleConfirmSave = async () => {
-    if (!user) return;
+    if (!user || saving) return;
+    setSaveError(null);
     if (!merchantName.trim()) {
-      Alert.alert('Missing Merchant', 'Please enter a merchant name.');
+      const msg = 'Please enter a merchant name.';
+      setSaveError(msg);
+      Alert.alert('Missing Merchant', msg);
       return;
     }
 
@@ -252,10 +256,9 @@ export default function ReceiptReviewScreen() {
       await refreshWorkspaceData();
       router.replace('/(tabs)');
     } catch (err) {
-      Alert.alert(
-        'Save Failed',
-        err instanceof Error ? err.message : 'Unable to save expense'
-      );
+      const msg = err instanceof Error ? err.message : 'Unable to save expense';
+      setSaveError(msg);
+      Alert.alert('Save Failed', msg);
     } finally {
       setSaving(false);
     }
@@ -288,6 +291,13 @@ export default function ReceiptReviewScreen() {
       </View>
 
       <ScrollView contentContainerClassName="px-5 py-4 pb-12 max-w-3xl w-full self-center gap-4">
+        {saveError && (
+          <View className="rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 p-3.5">
+            <Text className="text-xs font-semibold text-red-700 dark:text-red-300">
+              {saveError}
+            </Text>
+          </View>
+        )}
         {/* Receipt Preview Strip */}
         {activeScanDraft.localPreviewUris.length > 0 && (
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerClassName="flex-row gap-3">

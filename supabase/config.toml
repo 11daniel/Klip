@@ -23,7 +23,7 @@ file_size_limit = "10MiB"
 [storage.buckets.receipts]
 public = false
 file_size_limit = "10MiB"
-allowed_mime_types = ["image/jpeg", "image/png", "image/webp"]
+allowed_mime_types = ["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "application/pdf"]
 
 [auth]
 enabled = true

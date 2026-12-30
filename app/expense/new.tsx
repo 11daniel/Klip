@@ -35,12 +35,16 @@ export default function NewManualExpenseScreen() {
   const [notes, setNotes] = useState('');
   const [splitEqually, setSplitEqually] = useState(Boolean(activeHouseholdId));
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const handleSave = async () => {
-    if (!user) return;
+    if (!user || saving) return;
+    setSaveError(null);
     const numericTotal = Number(amount);
     if (!merchantName.trim() || !Number.isFinite(numericTotal) || numericTotal <= 0) {
-      Alert.alert('Invalid Input', 'Enter a merchant name and positive amount.');
+      const msg = 'Enter a merchant name and positive amount.';
+      setSaveError(msg);
+      Alert.alert('Invalid Input', msg);
       return;
     }
 
@@ -83,7 +87,9 @@ export default function NewManualExpenseScreen() {
       await refreshWorkspaceData();
       router.back();
     } catch (err) {
-      Alert.alert('Save Failed', err instanceof Error ? err.message : 'Unable to save');
+      const msg = err instanceof Error ? err.message : 'Unable to save';
+      setSaveError(msg);
+      Alert.alert('Save Failed', msg);
     } finally {
       setSaving(false);
     }
@@ -102,6 +108,13 @@ export default function NewManualExpenseScreen() {
       </View>
 
       <ScrollView contentContainerClassName="px-5 py-5 max-w-2xl w-full self-center gap-4">
+        {saveError && (
+          <View className="rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 p-3.5">
+            <Text className="text-xs font-semibold text-red-700 dark:text-red-300">
+              {saveError}
+            </Text>
+          </View>
+        )}
         <View className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 gap-4">
           <View>
             <Text className="text-xs font-semibold text-slate-500 mb-1">Merchant / Payee</Text>

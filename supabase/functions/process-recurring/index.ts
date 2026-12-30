@@ -79,14 +79,16 @@ Deno.serve(async (req: Request) => {
           owed_amount_original: s.amount,
           percentage: s.percentage ?? null,
         }));
-        await admin.from('expense_splits').insert(rows);
+        const { error: splitErr } = await admin.from('expense_splits').insert(rows);
+        if (splitErr) throw splitErr;
       }
 
       const nextDate = advanceDate(rule.next_run_date, rule.frequency);
-      await admin
+      const { error: updErr } = await admin
         .from('recurring_rules')
         .update({ next_run_date: nextDate, updated_at: new Date().toISOString() })
         .eq('id', rule.id);
+      if (updErr) throw updErr;
 
       createdCount += 1;
     }

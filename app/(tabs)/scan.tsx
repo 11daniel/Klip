@@ -41,10 +41,13 @@ export default function ScanScreen() {
   const [pages, setPages] = useState<string[]>([]);
   const [scanning, setScanning] = useState(false);
   const [statusText, setStatusText] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const captureFromCamera = async () => {
+    setErrorMessage(null);
     const perm = await ImagePicker.requestCameraPermissionsAsync();
     if (!perm.granted) {
+      setErrorMessage('Please allow camera access to scan receipts.');
       Alert.alert('Camera Permission', 'Please allow camera access to scan receipts.');
       return;
     }
@@ -58,6 +61,7 @@ export default function ScanScreen() {
   };
 
   const pickFromLibrary = async () => {
+    setErrorMessage(null);
     const res = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
       allowsMultipleSelection: true,
@@ -73,7 +77,8 @@ export default function ScanScreen() {
   };
 
   const handleExtract = async () => {
-    if (pages.length === 0) return;
+    if (pages.length === 0 || scanning) return;
+    setErrorMessage(null);
 
     // Offline capture queue fallback
     if (!isOnline) {
@@ -93,7 +98,9 @@ export default function ScanScreen() {
     }
 
     if (!user) {
-      Alert.alert('Sign In Required', 'Please sign in to scan and save receipts.');
+      const msg = 'Please sign in to scan and save receipts.';
+      setErrorMessage(msg);
+      Alert.alert('Sign In Required', msg);
       return;
     }
 
@@ -106,7 +113,7 @@ export default function ScanScreen() {
         imageUris: pages,
       });
 
-      setStatusText('Extracting line items & totals with Gemini 2.5 Flash...');
+      setStatusText('Extracting line items & totals with Gemini...');
       const response = await scanReceiptImages({
         receiptImageIds: uploaded.map((u) => u.id),
         householdId: activeHouseholdId,
@@ -121,10 +128,9 @@ export default function ScanScreen() {
       setPages([]);
       router.push('/expense/review');
     } catch (err) {
-      Alert.alert(
-        'Scan Failed',
-        err instanceof Error ? err.message : 'Unable to scan receipt right now.'
-      );
+      const msg = err instanceof Error ? err.message : 'Unable to scan receipt right now.';
+      setErrorMessage(msg);
+      Alert.alert('Scan Failed', msg);
     } finally {
       setScanning(false);
       setStatusText(null);
@@ -142,6 +148,14 @@ export default function ScanScreen() {
         </Text>
 
         <WorkspaceSwitcher />
+
+        {errorMessage && (
+          <View className="mt-4 rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 p-3.5">
+            <Text className="text-xs font-semibold text-red-700 dark:text-red-300">
+              {errorMessage}
+            </Text>
+          </View>
+        )}
 
         <View className="flex-row gap-3 mt-5">
           <TouchableOpacity

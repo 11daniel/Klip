@@ -13,6 +13,32 @@ interface ScanReceiptRequest {
   workspace_currency?: string;
 }
 
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const MAX_TOTAL_IMAGE_BYTES = 18 * 1024 * 1024; // stay safely under Gemini's 20MB inline limit
+
+function inferMimeType(storagePath: string, blobType?: string): string {
+  if (blobType && blobType !== 'application/octet-stream') {
+    return blobType;
+  }
+  const lower = storagePath.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.heic')) return 'image/heic';
+  if (lower.endsWith('.heif')) return 'image/heif';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  return 'image/jpeg';
+}
+
+function normalizeIsoDate(raw: string | undefined): string {
+  if (raw && /^\d{4}-\d{2}-\d{2}$/.test(raw.trim())) {
+    const parsed = new Date(`${raw.trim()}T00:00:00Z`);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString().slice(0, 10);
+    }
+  }
+  return new Date().toISOString().slice(0, 10);
+}
+
 async function fetchExchangeRate(
   fromCurrency: string,
   toCurrency: string,
@@ -50,13 +76,16 @@ Deno.serve(async (req: Request) => {
 
   try {
     const authHeader = req.headers.get('Authorization');
-    if (!authHeader) {
-      return jsonResponse({ error: 'Missing Authorization header' }, 401);
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return jsonResponse({ error: 'Missing or invalid Authorization header' }, 401);
     }
+    const jwt = authHeader.slice('Bearer '.length).trim();
 
     const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
     const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY')!;
-    const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
+    const geminiApiKey = Deno.env.get('GEMINI_API_KEY')?.trim();
+    const geminiModel = Deno.env.get('GEMINI_MODEL')?.trim() || DEFAULT_GEMINI_MODEL;
+
     if (!geminiApiKey) {
       return jsonResponse({ error: 'GEMINI_API_KEY is not configured' }, 500);
     }
@@ -68,13 +97,13 @@ Deno.serve(async (req: Request) => {
     const {
       data: { user },
       error: authError,
-    } = await supabase.auth.getUser();
+    } = await supabase.auth.getUser(jwt);
     if (authError || !user) {
       return jsonResponse({ error: 'Unauthorized' }, 401);
     }
 
     const body: ScanReceiptRequest = await req.json();
-    const imageIds = body.receipt_image_ids ?? [];
+    const imageIds = Array.isArray(body.receipt_image_ids) ? body.receipt_image_ids : [];
     if (imageIds.length === 0) {
       return jsonResponse({ error: 'receipt_image_ids must not be empty' }, 400);
     }
@@ -82,31 +111,52 @@ Deno.serve(async (req: Request) => {
     // Fetch receipt image rows (RLS ensures the user has access)
     const { data: images, error: imgError } = await supabase
       .from('receipt_images')
-      .select('id, storage_path, page_index')
+      .select('id, storage_path, page_index, status')
       .in('id', imageIds)
       .order('page_index', { ascending: true });
 
-    if (imgError || !images || images.length === 0) {
+    if (imgError) {
+      return jsonResponse({ error: `Failed to query receipt_images: ${imgError.message}` }, 500);
+    }
+    if (!images || images.length === 0) {
       return jsonResponse({ error: 'Receipt images not found or inaccessible' }, 404);
     }
 
     // Download each receipt page image and encode for Gemini multimodal request
     const imageParts = [];
+    let totalBytes = 0;
+
     for (const img of images) {
-      if (!img.storage_path) continue;
+      if (!img.storage_path || img.status === 'expired' || img.status === 'discarded') {
+        continue;
+      }
       const { data: blob, error: dlError } = await supabase.storage
         .from('receipts')
         .download(img.storage_path);
       if (dlError || !blob) {
-        return jsonResponse({ error: `Failed to download ${img.storage_path}` }, 500);
+        return jsonResponse(
+          { error: `Failed to download ${img.storage_path}: ${dlError?.message ?? 'empty'}` },
+          500
+        );
       }
       const bytes = new Uint8Array(await blob.arrayBuffer());
+      totalBytes += bytes.byteLength;
+      if (totalBytes > MAX_TOTAL_IMAGE_BYTES) {
+        return jsonResponse(
+          { error: 'Total receipt image size exceeds the 18 MB limit. Try fewer or smaller photos.' },
+          413
+        );
+      }
       imageParts.push({
         inlineData: {
-          mimeType: blob.type || 'image/jpeg',
+          mimeType: inferMimeType(img.storage_path, blob.type),
           data: encodeBase64(bytes),
         },
       });
+    }
+
+    if (imageParts.length === 0) {
+      return jsonResponse({ error: 'No active receipt images found to scan' }, 400);
     }
 
     const prompt = [
@@ -118,12 +168,14 @@ Deno.serve(async (req: Request) => {
       'Never invent items; if subtotal is not printed, set subtotal = total - tax - tip + discount.',
     ].join('\n');
 
-    const geminiUrl =
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`;
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`;
 
     const geminiRes = await fetch(geminiUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': geminiApiKey,
+      },
       body: JSON.stringify({
         contents: [
           {
@@ -141,16 +193,38 @@ Deno.serve(async (req: Request) => {
 
     if (!geminiRes.ok) {
       const errText = await geminiRes.text();
-      return jsonResponse({ error: 'Gemini extraction failed', details: errText }, 502);
+      return jsonResponse(
+        { error: `Gemini (${geminiModel}) extraction failed`, details: errText },
+        502
+      );
     }
 
     const geminiJson = await geminiRes.json();
-    const rawText = geminiJson?.candidates?.[0]?.content?.parts?.[0]?.text;
+    const parts: Array<{ text?: string; thought?: boolean }> =
+      geminiJson?.candidates?.[0]?.content?.parts ?? [];
+    const rawText = parts
+      .filter((p) => typeof p.text === 'string' && !p.thought)
+      .map((p) => p.text)
+      .join('')
+      .trim();
+
     if (!rawText) {
-      return jsonResponse({ error: 'Empty response from Gemini' }, 502);
+      return jsonResponse({ error: `Empty response from Gemini (${geminiModel})` }, 502);
     }
 
-    const extracted: ExtractedReceipt = JSON.parse(rawText);
+    let extracted: ExtractedReceipt;
+    try {
+      extracted = JSON.parse(rawText);
+    } catch {
+      return jsonResponse(
+        { error: 'Gemini returned invalid JSON', details: rawText.slice(0, 500) },
+        502
+      );
+    }
+
+    extracted.transaction_date = normalizeIsoDate(extracted.transaction_date);
+    extracted.line_items = Array.isArray(extracted.line_items) ? extracted.line_items : [];
+
     const validation = validateExtractedReceipt(extracted);
 
     const workspaceCurrency = (body.workspace_currency || extracted.currency || 'PHP').toUpperCase();
@@ -160,10 +234,11 @@ Deno.serve(async (req: Request) => {
       workspaceCurrency,
       extracted.transaction_date
     );
-    const convertedTotal = Math.round((extracted.total * exchangeRate + Number.EPSILON) * 100) / 100;
+    const convertedTotal =
+      Math.round((Number(extracted.total || 0) * exchangeRate + Number.EPSILON) * 100) / 100;
 
     // Duplicate detection: same workspace, date within ±1 day, total within ±0.01
-    const txDate = new Date(extracted.transaction_date);
+    const txDate = new Date(`${extracted.transaction_date}T00:00:00Z`);
     const minDate = new Date(txDate.getTime() - 86400000).toISOString().slice(0, 10);
     const maxDate = new Date(txDate.getTime() + 86400000).toISOString().slice(0, 10);
 
@@ -172,8 +247,8 @@ Deno.serve(async (req: Request) => {
       .select('id, merchant_name, transaction_date, original_total, original_currency')
       .gte('transaction_date', minDate)
       .lte('transaction_date', maxDate)
-      .gte('original_total', Math.max(0, extracted.total - 0.01))
-      .lte('original_total', extracted.total + 0.01)
+      .gte('original_total', Math.max(0, Number(extracted.total || 0) - 0.01))
+      .lte('original_total', Number(extracted.total || 0) + 0.01)
       .limit(5);
 
     if (body.household_id) {
@@ -182,18 +257,23 @@ Deno.serve(async (req: Request) => {
       dupQuery = dupQuery.is('household_id', null).eq('user_id', user.id);
     }
 
-    const { data: candidates } = await dupQuery;
-    const normalizedMerchant = extracted.merchant_name.trim().toLowerCase();
+    const { data: candidates, error: dupErr } = await dupQuery;
+    if (dupErr) {
+      console.warn('Duplicate check query failed:', dupErr.message);
+    }
+
+    const normalizedMerchant = (extracted.merchant_name || '').trim().toLowerCase();
     const duplicate_candidates = (candidates ?? []).filter((c) => {
       const existing = c.merchant_name.trim().toLowerCase();
       return (
         existing === normalizedMerchant ||
-        existing.includes(normalizedMerchant) ||
-        normalizedMerchant.includes(existing)
+        (normalizedMerchant.length >= 3 && existing.includes(normalizedMerchant)) ||
+        (existing.length >= 3 && normalizedMerchant.includes(existing))
       );
     });
 
     return jsonResponse({
+      model: geminiModel,
       extracted,
       validation,
       fx: {
